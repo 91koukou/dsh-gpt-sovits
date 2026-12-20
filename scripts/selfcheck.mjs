@@ -573,7 +573,7 @@ check('client: injects its stylesheet through the loader CSS protocol', () => {
   const tag = styleTags[0]
   assert(tag.dataset.plugin === 'dsh-gpt-sovits', 'stylesheet must carry data-plugin')
   assert(typeof tag.dataset.pluginCss === 'string' && tag.dataset.pluginCss !== '', 'stylesheet must carry data-plugin-css')
-  for (const rule of ['padding:6px', 'height:calc(28px', 'data-active', ':hover']) {
+  for (const rule of ['padding:6px', 'height:calc(28px', 'data-active', ':hover', 'border:0.5px solid', 'border-radius:8px']) {
     assert(tag.textContent.includes(rule), `stylesheet is missing "${rule}"`)
   }
   return `${tag.dataset.pluginCss} (${tag.textContent.length} chars)`
@@ -675,7 +675,25 @@ check('client: the store is read only through the chat hook', () => {
   assert(/typeof container\.values === "function"/.test(clientSource), 'values() is the accessor that works')
   assert(!/nodes\.size === "number"/.test(clientSource), 'no size check: this container has no size')
   assert(/legacy\.nodes/.test(clientSource), 'the older array layout must stay readable')
-  return 'hook-only reads, values() accessor, legacy fallback'
+  /*
+   * DSH 0.3: `snapshot.order` is the presentation order and `nodes.values()` is materialisation
+   * order ("without imposing render order"). Measured on 0.3.0-rc.2, the two disagreed and the
+   * last materialised node was an older turn, so the player kept restarting old replies.
+   */
+  const storeApi = loadClient({ effects: false, env: fakeWindow() }).exports.__test
+  const newer = { kind: 'assistant-step', data: { finalNode: { messageId: 'newer', blocks: [{ kind: 'text', text: 'new' }] } } }
+  const older = { kind: 'assistant-step', data: { finalNode: { messageId: 'older', blocks: [{ kind: 'text', text: 'old' }] } } }
+  const byKey = { a: older, b: newer }
+  const orderedSnapshot = {
+    order: ['a', 'b'],
+    nodes: { get: (key) => byKey[key], values: () => [newer, older] },
+  }
+  const orderedNodes = storeApi.snapshotNodes(orderedSnapshot)
+  assert(orderedNodes.length === 2 && orderedNodes[1] === newer,
+    'presentation order must win over materialisation order')
+  assert(storeApi.selectLatestMessageId(orderedSnapshot) === 'newer',
+    'the newest reply must be the last in presentation order')
+  return 'hook-only reads, order-first nodes, legacy fallback'
 })
 
 check('client: auto-read never speaks the same reply twice', () => {
@@ -730,8 +748,8 @@ check('client: enabling auto-read does not read the reply already on screen', ()
   // The persisted last-read mark is the gate, not a per-instance flag: N drivers
   // mount at once, so per-instance state is not shared and every copy would
   // treat itself as the one that just switched on.
-  assert(/lastRead\.current === latestId/.test(clientSource), 'the persisted mark must gate playback')
-  assert(/readStored\(LAST_READ_KEY/.test(clientSource), 'the mark must be read at mount')
+  assert(/readMark === latestId/.test(clientSource), 'the persisted mark must gate playback')
+  assert(/readMarkFor\(session\)/.test(clientSource), 'the mark must be read per conversation')
   return 'gated on the persisted mark'
 })
 
@@ -765,8 +783,9 @@ function fakeChatStore(turns) {
 async function driveAutoRead({ turns, autoReadOnLoad, previousLastRead }) {
   const env = fakeWindow()
   if (autoReadOnLoad) env.window.localStorage.setItem('gpt-sovits.autoRead', '1')
-  // The persisted mark of the reply that was already spoken, if any.
-  if (previousLastRead !== undefined) env.window.localStorage.setItem('gpt-sovits.lastRead', previousLastRead)
+  // The persisted mark of the reply that was already spoken, if any. Marks are keyed by
+  // conversation now, and this driver is given `session-test` below.
+  if (previousLastRead !== undefined) env.window.localStorage.setItem('gpt-sovits.lastRead.session-test', previousLastRead)
 
   const store = fakeChatStore(turns)
   const useChat = (selector) => selector(store)
@@ -1048,7 +1067,9 @@ await (async () => {
      * check what a restart actually leaves behind — a source-text assertion cannot see a stale
      * queue or a surviving claim.
      */
-    const restartApi = loadClient({ effects: false, env: fakeWindow() }).exports.__test
+    const restartEnv = fakeWindow()
+    restartEnv.window.localStorage.setItem('gpt-sovits.lastRead.session-keep', 'msg-keep')
+    const restartApi = loadClient({ effects: false, env: restartEnv }).exports.__test
     assert(typeof restartApi.restart === 'function', 'the restart must be reachable for a check')
 
     const run = restartApi.player
@@ -1069,9 +1090,10 @@ await (async () => {
     assert(run.playing === false && run.busy === false, 'playback must be stopped')
     assert(restartApi.CLAIMED.size === 0, 'the claims must be released')
     assert(restartApi.pluginEpoch() === 1, `the epoch must advance, got ${restartApi.pluginEpoch()}`)
-    // The read mark is persisted, so it must be gone from storage too — otherwise the next
-    // conversation's own reply would look already read.
-    assert(restartApi.readMark() === '', `the read mark must be cleared, got ${JSON.stringify(restartApi.readMark())}`)
+    // The read mark is per conversation now: switching must preserve it rather than wipe it,
+    // or coming back to a conversation would replay its last reply.
+    assert(restartApi.readMark('session-keep') === 'msg-keep',
+      `a switch must keep the conversation mark, got ${JSON.stringify(restartApi.readMark('session-keep'))}`)
 
     /*
      * One switch produces several signals a render apart, so a second call inside the guard
@@ -1099,7 +1121,7 @@ await (async () => {
     const restartBody = clientSource.slice(clientSource.indexOf('const RESTART_PLUGIN = (reason)'));
     assert(/player\.restart\(\)/.test(restartBody), 'the restart must reset the player')
     assert(/CLAIMED\.clear\(\)/.test(restartBody), 'the restart must release the claims')
-    assert(/writeStored\(LAST_READ_KEY, ""\)/.test(clientSource), 'the restart must forget the read mark')
+    assert(!/writeStored\(LAST_READ_KEY, ""\)/.test(clientSource), 'the restart must keep per-conversation read marks')
     assert(/PLUGIN_EPOCH \+= 1/.test(restartBody), 'the restart must bump the epoch')
 
     /*
@@ -1278,6 +1300,16 @@ await (async () => {
      */
     const client = loadClient({ effects: false, env: fakeWindow() })
     const player = client.exports.__test.player
+    /*
+     * The signal is the newest *loaded* turn, not how many turns are loaded: DSH 0.3 grows
+     * a window of history at the front, which used to look like a new turn and reset the queue.
+     */
+    assert(client.exports.__test.selectTurnCount({ timeline: { turnOrder: [5, 6, 7] } }) === 7,
+      'the newest loaded turn is the last turn in timeline order')
+    assert(client.exports.__test.selectTurnCount({ timeline: { turnOrder: [1, 2, 3, 4, 5, 6, 7] } }) === 7,
+      'loading older turns at the front must not look like a new turn')
+    assert(client.exports.__test.selectTurnCount({ timeline: { turnOrder: [5, 6, 7, 8] } }) === 8,
+      'a genuinely new turn must advance the signal')
     const words = { link: '链接', path: '路径', id: '编号', code: '长代码', codeBlock: '（代码块已省略）' }
     const spoken = []
     player.requestClip = async (text) => {
@@ -1990,6 +2022,8 @@ check('host: audio is served from memory, with the on-disk clips reclaimed', () 
   assert(/const evictAudio/.test(hostSource), 'eviction must be its own step')
   assert(/audioCacheBytes/.test(hostSource), 'the byte total must be tracked')
   assert(/purgeLegacyAudioFiles/.test(hostSource), 'the files an older version left must be reclaimed')
+  assert(/const dir = audioDir\b/.test(hostSource), 'the reclaim must use the audio directory path')
+  assert(!/audioDir\(\)/.test(hostSource), 'audioDir is a path string, not a function; calling it throws into the catch')
   assert(/rmSync/.test(hostSource), 'the reclaim must actually delete')
 
   // The route must read memory, never the filesystem.
@@ -2032,6 +2066,11 @@ check('host: diagnostics are bounded, in memory and on disk', () => {
   assert(trimCap, 'the ceiling must actually evict')
   assert(/DIAG_MAX_BYTES/.test(hostSource), 'the log needs a size cap')
   assert(/rotateIfLarge\(diagPath, DIAG_MAX_BYTES\)/.test(hostSource), 'the cap must be applied before each append')
+  // A render- or poll-driven report must dedupe, or every re-render writes a line synchronously.
+  assert(/diag\("action-render", \{ messageId: messageId \?\? null, hasHook: typeof useChat === "function" \}, \{ once: true \}\)/.test(clientSource),
+    'the read-aloud action must report once, not once per render')
+  assert(/diag\("greet-wait", \{ state: payload\.state \?\? null, attempt \}, \{ once: true \}\)/.test(clientSource),
+    'greeting polling must report once per page, not once every 500 ms')
   assert(/renameSync\(file, previous\)/.test(hostSource), 'rotation must keep the previous file')
 
   // And the reduction must behave: a family collapses, a plain name does not.

@@ -387,6 +387,15 @@ def main():
             time.sleep(POLL_SECONDS)
         log(options.log, 'ready=%s' % ready)
         if not ready:
+            # Do not leave the child we started holding the GPU with nobody watching it. The
+            # supervisor is the only owner it has, so leaving here without stopping it is how an
+            # engine that never became ready became an orphan.
+            try:
+                if child.poll() is None:
+                    child.kill()
+                    log(options.log, 'stopped the engine it started: it never became ready')
+            except Exception as error:
+                log(options.log, 'WARN could not stop the unready engine: %r' % (error,))
             return 1
 
     # Written on every path, including adoption: the next DSH reads this to find
