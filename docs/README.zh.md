@@ -12,7 +12,7 @@
 >
 > **验证状态：全部通过** ✅ —— 62 项离线自检 ✅ / 16 项真实引擎集成测试 ✅ / 界面按钮与自动朗读人工实测 ✅
 >
-> 开发与验证环境：**Windows 11** · DSH 桌面版（客户端契约 `0.2.0-rc.2`）· Node **v24.21.0** · **RTX 5070 Ti (16 GB)** · Python **3.9.13** + torch **2.7.0+cu128** · GPT-SoVITS **v2Pro** @ `127.0.0.1:9880`
+> 开发与验证环境：**Windows 11** · DSH 桌面版（客户端契约 `0.2.0-rc.2`；v0.3.4 另在 `0.3.0-rc.2` 上实测）· Node **v24.21.0** · **RTX 5070 Ti (16 GB)** · Python **3.9.13** + torch **2.7.0+cu128** · GPT-SoVITS **v2Pro** @ `127.0.0.1:9880`
 >
 > 详细说明见 [它是怎么来的](#它是怎么来的) 与 [✅ 测试通过的运行环境](#-测试通过的运行环境)。
 
@@ -115,6 +115,7 @@ dsh plugin --profile desktop remove dsh-gpt-sovits
 | `v0.3.1` | **切换会话真正停播**：判据改为跨卸载重挂存活的模块级变量（v0.3.0 那版存在组件 `useRef` 里，而会话槽位按代际 key 重挂，于是永不触发）；驱动卸载时额外释放音频元素 |
 | `v0.3.2` | **四处可靠性修复**：计划内的取消不再被上报成播放失败、被淘汰的音频自动重新合成、一个回合只重置一次（原先 8 个副本各来一遍）、诊断事件有了内存与磁盘上限 |
 | `v0.3.3` | **启动内存检查**：每次启动 DSH 先读一次可用内存，低于 4.0 GB（可调）就不进入启动引擎的阶段；插件本身照常加载，设置页与状态卡会说明原因，可手动启动引擎 |
+| `v0.3.4` | **DSH 0.3 适配与可靠性修复**：按展示顺序读 ChatSnapshot、按最新已加载轮次判断新一轮、按会话保存读标记；修复长回复从头重读与重复、停止后重播、hook 数量、引擎/日志/设置写入等问题；按钮加边框与圆角 |
 
 版本变更记录见 [CHANGELOG.md](../CHANGELOG.md)。
 
@@ -670,7 +671,7 @@ await withEngine(() => speak({ ... }))   // ❌ 外层占着队列，内层等�
 |---|---|
 | 操作系统 | **Windows 11 专业版** `10.0.26200`（64 位） |
 | 宿主 | **DSH 桌面版**（Electron），profile = `desktop` |
-| 宿主客户端契约 | `@deepseek-ai/dsh-client-*` **0.2.0-rc.2** |
+| 宿主客户端契约 | `@deepseek-ai/dsh-client-*` **0.2.0-rc.2**（v0.3.4 另在 **0.3.0-rc.2** 实测） |
 | Node.js（插件运行时） | **v24.21.0**（DSH 自带运行时；`engines` 要求 `>=22`） |
 | GPU | **NVIDIA GeForce RTX 5070 Ti**，16303 MiB 显存，驱动 616.92 |
 | Python（引擎侧） | **3.9.13**（GPT-SoVITS 集成运行时） |
@@ -678,7 +679,7 @@ await withEngine(() => speak({ ... }))   // ❌ 外层占着队列，内层等�
 | GPT-SoVITS 检出 | `GPT-SoVITS-v2pro-20250604-nvidia50`（含 `GPT_weights` … `v4`、`SoVITS_weights` … `v4` 全部权重目录） |
 | 实测使用的模型版本 | **v2Pro** |
 | 引擎监听 | `http://127.0.0.1:9880` |
-| 插件版本 | v0.3.3 |
+| 插件版本 | v0.3.4 |
 
 **实测性能**（同一台机器，`sample_steps 32`、参考文本已填）：
 
@@ -1321,3 +1322,62 @@ const startupGate = { ...memoryVerdict(...), checkedAt, bypassed: false }
 #### 与 0.3.3 早期设计的关系
 
 最初的实现是「内存不足就把整个插件自我停用」（往 profile 的 `cordis.patch.yml` 写 `disabled: true`）。实测暴露出两个问题：一是插件管理器本身还没就绪时停用会失败（日志里只剩 `the entry cannot be disabled; running anyway`），二是停用之后设置页一起消失，想改阈值反而得先去插件管理器把它打开。现在改成：**闸门只扣住引擎，插件始终可用。**
+
+---
+
+### 21. DSH 0.3 适配：ChatSnapshot 顺序、已加载轮次与按会话读标记
+
+DSH 0.3.0-rc.2 下长回复会出现「只读开头一点、随后重复」。原因不在引擎，而在两处 store 语义变化，外加三处客户端接口变化。
+
+#### 21.1 两处 store 语义变化
+
+| 变化 | 原来做的 | 现在做的 |
+|---|---|---|
+| `ChatSnapshot` 拆成 `order`（可见节点的展示顺序）与 `nodes.values()`（只保证物化、不保证渲染顺序） | 按 `values()` 顺序取「最后一条助手消息」；`order` 只在长度相等时做过滤，并未真正排序 | `snapshotNodes()` 优先按 `order` 通过 `nodes.get(key)` 取节点，`values()` 只作没有 order 时的后备 |
+| `timeline.turnOrder` 变成 **Loaded Turns**（已加载轮次窗口），加载历史时会在头部增长 | 用 `turnOrder.length` 当轮次计数，窗口一长就触发 `turn-reset` | `selectTurnCount()` 取 `turnOrder` 最后一个元素（最新已加载轮次）；加载旧轮次不算新一轮 |
+
+`snapshot.order` 与 `nodes.values()` 不一致时，`latestId` 会倒退到旧消息；历史窗口增长又会把刚入队的回复 `stop()` 掉，随后其他 driver 副本把同一回复从第一句重新入队，就成了听到的「重复」。
+
+#### 21.2 实测时间线
+
+`$DSH_HOME/gpt-sovits/diag.log`（修复前，2026-12-15 04:36–04:37Z）：
+
+```
+04:37:06  conversation-changed -> session-1379…
+04:37:06  speak b589540c（turn 133，04:27 的旧回复）
+04:37:09  speak e49f1828（turn 132，04:19 的旧回复）
+04:37:09.394 speak -> queued blocks=12 queued=37
+04:37:09.398 turn-reset turns=7 dropped=35   ← 窗口长度
+04:37:09.400 speak 同一 id -> queued blocks=12
+```
+
+修复后（12:44 / 12:53 重启，会话日志确认 `turn/start turn=136` 于 04:44:20.964 发生）：
+
+```
+04:44:20.913 speak aa88416b -> queued 16
+04:44:21.502 turn-reset turns=136 dropped=26  ← 最新已加载轮次
+（之后没有旧 id 的 speak）
+```
+
+#### 21.3 读标记与切换基线
+
+- 读标记从单一 key 改为 `gpt-sovits.lastRead.<sessionId>`；`player.restart()` 不再清空它，切换会话再切回不会重读。旧版单一 key 仍作为迁移后备（只匹配同一条消息 id）。
+- 切换到会话时记录 `BASELINE_SESSION`：最新已定稿回复算历史（标已读），仍在流式的回复算本轮新答、照常朗读；没有回复时会消耗基线，因此新会话的第一条回答不会被吞；单轮且无读标记时也不吞。
+- `SILENCED` 与队列的 `CLAIMED` 分开：用户点停止后，这条仍在流式增长的回复不会从第一句重新入队（`CLAIMED` 在 `turn-reset` 时清空，不再导致旧回复重读）。
+- 相关函数：`readMarkKey` / `readMarkFor` / `writeMarkFor`、`selectLoadedTurnCount`、`BASELINE_SESSION`、`SILENCED`。
+
+#### 21.4 其它客户端接口适配
+
+| DSH 0.3 / 2.3 变化 | 处理 |
+|---|---|
+| 路由默认鉴权（0.2.2-rc.2 起） | API/音频路由声明 `auth: 'anonymous'`，保留 loopback 与同源校验 |
+| list slot 的 `[data-slot-item]` 包装（0.2.3-alpha.2） | `placeAfterBranch()` 检测到包装后返回 `wrapped`，不再移动 React 管理的 DOM；按钮留在 slot 自然顺序 |
+| hover-only 操作条 | 朗读/合成中给按钮加 `data-action-ongoing`，操作条保持可见 |
+| 分支按钮的 aria-label | 从 `chat` 命名空间（`localeService.bind("chat")`）读取，之前取到的是本插件自己的 key |
+| 按钮外观 | 两个朗读按钮都加 0.5px 边框与 8px 圆角，与设置页/控制台按钮统一，并与官方“语音朗读”的幽灵按钮区分 |
+| 宿主启动 / 清理 | 两个 `void (async …)()` 启动块补 `.catch`；新增 `spawn` 的 `error` 监听、启动槽位在探测前占用、引擎停止或探活失败时清空权重缓存 |
+| 其余此前修复 | `pauseFor` 停止后 resolve、hook 数量稳定、`cut0/cut5` 缓存键、单句失败不丢后续队列、离线 `AudioContext`、`audioDir()` 真实调用、设置原子写、bat 文件 UTF-8、日志尾读与轮转、诊断 only-once 等 |
+
+#### 21.5 自检
+
+62 项离线自检全部通过（`node scripts/selfcheck.mjs`），其中新增断言执行 `snapshotNodes` / `selectLatestMessageId` / `selectTurnCount`：展示顺序优先于物化顺序；`turnOrder` 头部增长不算新一轮，末尾新增轮次才算；按会话的读标记在 restart 后保留。`node --check` 同时覆盖宿主与客户端 bundle。

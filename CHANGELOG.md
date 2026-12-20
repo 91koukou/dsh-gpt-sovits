@@ -6,6 +6,78 @@ All notable changes to this plugin are recorded here. The format follows
 
 ---
 
+## [0.3.4] — 2026-12-20
+
+DSH 0.3 adaptation and a reliability pass. The read-aloud queue now follows the new chat store and
+loaded-turn window, so a long reply is read through instead of restarting from its first sentence.
+
+### Fixed
+
+- **A long reply restarted from its first sentence under DSH 0.3.** DSH 0.3 separated the chat store's
+  presentation order (`snapshot.order`, read through `nodes.get(key)`) from `nodes.values()`, which
+  returns materialised nodes without imposing render order. Reading nodes in materialisation order made
+  `latestId` walk backwards through history as it loaded. `snapshotNodes()` now follows `snapshot.order`;
+  `values()` remains only the fallback for builds without an order array.
+
+- **A loaded history window cancelled the queue.** `timeline.turnOrder` is now the loaded-turn window, not
+  the whole conversation: its length grew as older turns arrived, which looked like a new user turn and
+  fired `turn-reset` right after a reply had been queued. `selectTurnCount()` takes the newest loaded
+  turn (the last element) instead, so only a genuinely new turn resets the queue.
+
+- **A reply was re-spoken from its opening after a reset.** Read marks are now keyed by conversation
+  (`gpt-sovits.lastRead.<sessionId>`) and survive a switch; every driver copy reads the live mark rather
+  than its own mount-time snapshot. Switching to a conversation establishes a baseline: its newest
+  settled reply is history, while a still-streaming reply is the new turn's answer and is spoken. A
+  conversation with a single loaded turn and no mark is treated as a new conversation whose first
+  answer must not be swallowed. Older single-key marks still apply as a migration fallback.
+
+- **Stopping a reply did not keep it stopped.** A still-streaming reply the user stopped was queued
+  again from its first sentence on the next text update; `SILENCED` is a separate set from the queue's
+  `CLAIMED`, checked before any branch, and is cleared on a conversation switch.
+
+- **Hook-count changes could break the chat page.** `useAddressedText` returned before calling
+  `useChat` while no message id existed, and shape probes ran extra hook calls behind conditionals; the
+  hook is now unconditional and those render-time probes are gone.
+
+- **One stop left the queue dead until a reload.** `pauseFor()`'s promise was never resolved when
+  `stop()` cleared its timer; `stop()` now wakes the waiter, which lets `drain()` reach its `finally`.
+
+- **The engine lifecycle could leave the wrong voice or an orphan behind.** A failed `spawn` now has an
+  error listener (no unhandled `error` event), `launching` is claimed before the health probe and
+  released when a start fails, boot/orphan-sweep async blocks handle their rejections, the weights cache
+  is forgotten whenever the engine stops or is found down, and the supervisor kills a child that never
+  becomes ready within 140 seconds.
+
+- **Reliability clean-up carried in from the same pass**: the clip cache key includes the split method
+  (`cut0`/`cut5`); one failed sentence no longer drops the already-prefetched queue (failures are
+  reported and the queue continues); `launched: false` with `running: true` is accepted as success;
+  settings are written atomically; `settings.local.bat` is UTF-8 with `chcp 65001` for Chinese paths;
+  `purgeLegacyAudioFiles()` now actually deletes old clips (it called the `audioDir` string as a
+  function); the engine/diag log readers take a bounded 256 KB tail and rotate; the drive scan is lazy;
+  per-render and per-poll diagnostics are reported once; and the preview/read-aloud controls can cancel
+  while synthesis is loading.
+
+### Changed
+
+- **DSH 0.3 client surface.** Routes register with `auth: 'anonymous'` and keep the loopback/origin
+  guards (DSH 0.3 authenticates routes by default, which broke callers without the renderer cookie);
+  `placeAfterBranch()` recognizes the `[data-slot-item]` wrapper and leaves React-owned nodes alone
+  (the button stays in slot order); the read-aloud control carries `data-action-ongoing` so the
+  hover-only action row stays visible while it is active; the branch button's label is read from the
+  `chat` locale namespace instead of the plugin's own; and both read-aloud buttons get a bordered,
+  rounded frame.
+
+- **Validation environment is DSH 0.3.0-rc.2.** The full documentation's host-contract line now names
+  `0.3.0-rc.2`. The client and store changes were verified in the live app; see the new appendix 21 in
+  the documentation for the diagnostic timeline.
+
+### Tests
+
+62 offline checks (`node scripts/selfcheck.mjs`), all passing, plus `node --check` on the host and client
+bundles. The new assertions execute the store helpers: presentation order beats materialisation order,
+a turnOrder window that grows at the front is not a new turn while a new last turn is, and per-session
+read marks survive a restart.
+
 ## [0.3.3] — 2026-10-21
 
 A startup memory check: DSH is opened, free memory is read once, and only then is the engine allowed

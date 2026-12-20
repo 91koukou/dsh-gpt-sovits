@@ -12,7 +12,7 @@
 >
 > **Verification: all green** ✅ — 62 offline checks ✅ / 16 live-engine integration checks ✅ / button and auto-read confirmed by hand ✅
 >
-> Verified on: **Windows 11** · DSH desktop build (client contract `0.2.0-rc.2`) · Node **v24.21.0** · **RTX 5070 Ti (16 GB)** · Python **3.9.13** + torch **2.7.0+cu128** · GPT-SoVITS **v2Pro** @ `127.0.0.1:9880`
+> Verified on: **Windows 11** · DSH desktop build (client contract `0.2.0-rc.2`; v0.3.4 also verified on `0.3.0-rc.2`) · Node **v24.21.0** · **RTX 5070 Ti (16 GB)** · Python **3.9.13** + torch **2.7.0+cu128** · GPT-SoVITS **v2Pro** @ `127.0.0.1:9880`
 >
 > More detail in [How it came about](#how-it-came-about) and [✅ The environment the tests passed on](#-the-environment-the-tests-passed-on).
 
@@ -115,6 +115,7 @@ Each release is anchored by a tag, so **an older version is never overwritten by
 | `v0.3.1` | **A conversation switch really does stop the voice**: the signal moved to a module-level value that survives the unmount-and-remount (0.3.0 kept it in the component's `useRef`, and a session slot is re-keyed per session, so it never fired); an unmounting driver also releases its audio element |
 | `v0.3.2` | **Four reliability fixes**: a deliberate cancellation is no longer reported as a playback failure, an evicted clip is re-synthesized, one turn resets the queue once instead of once per driver copy, and the diagnostics have memory and disk ceilings |
 | `v0.3.3` | **Startup memory check**: free memory is read on each DSH launch, and below 4.0 GB (adjustable) the engine is not started; the plugin itself stays loaded, the status card explains why, and the engine can be started by hand |
+| `v0.3.4` | **DSH 0.3 adaptation and reliability pass**: read ChatSnapshot in presentation order, take the newest loaded turn as the new-turn signal, keep read marks per conversation; fixes replies restarting from their first sentence and repeating, replay after a manual stop, hook-count changes, engine/log/settings writing, and more; read-aloud buttons get a framed rounded border |
 
 Per-version changes are listed in [CHANGELOG.md](../CHANGELOG.md).
 
@@ -609,7 +610,7 @@ Worth noting: it **did not understand its own host at first**. Its opening attem
 |---|---|
 | OS | **Windows 11 Pro** `10.0.26200` (64-bit) |
 | Host | **DSH desktop build** (Electron), profile = `desktop` |
-| Host client contract | `@deepseek-ai/dsh-client-*` **0.2.0-rc.2** |
+| Host client contract | `@deepseek-ai/dsh-client-*` **0.2.0-rc.2** (v0.3.4 also verified on **0.3.0-rc.2**) |
 | Node.js (plugin runtime) | **v24.21.0** (DSH's bundled runtime; `engines` asks for `>=22`) |
 | GPU | **NVIDIA GeForce RTX 5070 Ti**, 16303 MiB VRAM, driver 616.92 |
 | Python (engine side) | **3.9.13** (GPT-SoVITS integrated runtime) |
@@ -617,7 +618,7 @@ Worth noting: it **did not understand its own host at first**. Its opening attem
 | GPT-SoVITS checkout | `GPT-SoVITS-v2pro-20250604-nvidia50` (with every `GPT_weights` … `v4` and `SoVITS_weights` … `v4` directory present) |
 | Model version actually used | **v2Pro** |
 | Engine endpoint | `http://127.0.0.1:9880` |
-| Plugin version | v0.3.3 |
+| Plugin version | v0.3.4 |
 
 **Measured latency** (same machine, `sample_steps 32`, reference transcript filled in):
 
@@ -1351,3 +1352,77 @@ The first implementation switched the whole plugin off when memory was short (wr
 failed whenever the plugin manager was not ready yet (the log kept only `the entry cannot be
 disabled; running anyway`), and once disabled, the settings page disappeared with it — so changing the
 threshold required re-enabling the plugin first. The current design keeps the gate on the engine only.
+
+---
+
+### 21. DSH 0.3 adaptation: ChatSnapshot order, loaded turns and per-conversation read marks
+
+Under DSH 0.3.0-rc.2 a long reply could be read for its opening only and then start over. The cause
+was not the engine: two chat-store semantics changed, and three client surfaces moved with them.
+
+#### 21.1 Two chat-store changes
+
+| Change | What the plugin did | What it does now |
+|---|---|---|
+| `ChatSnapshot` now separates `order` (presentation order of visible nodes) from `nodes.values()` (materialised nodes, with no render order) | Took "the last assistant message" from `values()`; `order` was only used as a filter when the lengths matched, so it never sorted | `snapshotNodes()` reads nodes in `snapshot.order` through `nodes.get(key)`; `values()` is only the fallback when no order array exists |
+| `timeline.turnOrder` is now the **loaded-turn window**, and grows at the front as history loads | Used `turnOrder.length` as the turn counter, so a window that grew fired `turn-reset` | `selectTurnCount()` returns the last element (the newest loaded turn); loading older turns is not a new turn |
+
+When the two node orders disagree, `latestId` walks backwards into old messages; when the window
+grows, a just-queued reply is stopped and another driver copy then queues the same reply from its
+first sentence — which is the repeat you hear.
+
+#### 21.2 What the live timeline showed
+
+`$DSH_HOME/gpt-sovits/diag.log` (before the fix, 2026-12-15 04:36–04:37Z):
+
+```
+04:37:06  conversation-changed -> session-1379…
+04:37:06  speak b589540c (turn 133, a reply from 04:27)
+04:37:09  speak e49f1828 (turn 132, a reply from 04:19)
+04:37:09.394 speak -> queued blocks=12 queued=37
+04:37:09.398 turn-reset turns=7 dropped=35   ← window length
+04:37:09.400 speak same id -> queued blocks=12
+```
+
+After the fix (restarts at 12:44 and 12:53; the session log confirms `turn/start turn=136` at
+04:44:20.964Z):
+
+```
+04:44:20.913 speak aa88416b -> queued 16
+04:44:21.502 turn-reset turns=136 dropped=26  ← newest loaded turn
+(no further speak of the old id)
+```
+
+#### 21.3 Read marks and the switch baseline
+
+- Read marks moved from one global key to `gpt-sovits.lastRead.<sessionId>`; `player.restart()` no
+  longer clears them, so switching away and back does not replay a reply. The old single key is kept
+  as a migration fallback (it matches exactly one message id).
+- A switch records `BASELINE_SESSION`: the newest settled reply is history and is marked read, while a
+  reply still streaming is the new turn's answer and is read normally. A conversation with no reply
+  consumes the baseline, so its first answer is not swallowed; a single-turn conversation with no mark
+  is treated the same way.
+- `SILENCED` is separate from the queue's `CLAIMED`: after the user stops a reply, its later text
+  updates are not queued from the first sentence again (clearing `CLAIMED` on `turn-reset` can no
+  longer replay the previous reply).
+- Relevant names: `readMarkKey` / `readMarkFor` / `writeMarkFor`, `selectLoadedTurnCount`,
+  `BASELINE_SESSION`, `SILENCED`.
+
+#### 21.4 Other client-surface adaptations
+
+| DSH 0.3 / 2.3 change | What the plugin does now |
+|---|---|
+| Routes authenticate by default (since 0.2.2-rc.2) | API/audio routes declare `auth: 'anonymous'`; loopback and same-origin guards stay |
+| `[data-slot-item]` wrapper around list-slot winners (0.2.3-alpha.2) | `placeAfterBranch()` detects the wrapper and returns `wrapped`; it no longer moves React-owned nodes, and the button stays in slot order |
+| Hover-only action row | the read-aloud control carries `data-action-ongoing` while loading/playing so the row stays visible |
+| Branch button aria-label | read from the `chat` locale namespace (`localeService.bind("chat")`) — previously the plugin's own key was read |
+| Button appearance | both read-aloud buttons have a 0.5px border and 8px radius, matching the settings/console buttons and distinguishing them from the official read-aloud's ghost button |
+| Host start-up and clean-up | both `void (async …)()` boot blocks now `.catch`; `spawn` has an `error` listener; the launch slot is claimed before the health probe; the weights cache is forgotten whenever the engine stops or is found down |
+| Other fixes in the same pass | `pauseFor` settles on stop, hook count is stable, `cut0`/`cut5` are in the cache key, a failed sentence no longer drops the queue, offline `AudioContext`, `audioDir()` is used correctly, atomic settings, UTF-8 bat file, bounded log tails and rotation, once-only diagnostics |
+
+#### 21.5 Self-check
+
+All 62 offline checks pass (`node scripts/selfcheck.mjs`). New assertions execute `snapshotNodes` /
+`selectLatestMessageId` / `selectTurnCount`: presentation order beats materialisation order; a
+`turnOrder` that grows at the front is not a new turn while a new last turn is; per-conversation read
+marks survive a restart. `node --check` covers both host and client bundles.
